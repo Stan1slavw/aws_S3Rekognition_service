@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Tuki Image Upload & Search</title>
+    <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<main>
+    <header>
+        <div>
+            <h1>Tuki Image Upload & Search</h1>
+        </div>
+    </header>
+
+    <div class="grid">
+        <div class="card">
+            <h2>Upload & Index</h2>
+            <form id="upload-form">
+                <label for="file-input">Select image</label>
+                <input id="file-input" type="file" accept="image/*" required>
+                <div style="margin-top:12px;">
+                    <button type="submit">Upload to S3 & Index</button>
+                </div>
+            </form>
+            <div id="upload-status" class="status" aria-live="polite"></div>
+        </div>
+
+        <div class="card">
+            <h2>Search by Label</h2>
+            <form id="search-form">
+                <label for="search-query">Label query</label>
+                <input id="search-query" type="text" placeholder="e.g., cat, ball, tree" required>
+                <div style="margin-top:12px;">
+                    <button type="submit">Search</button>
+                </div>
+            </form>
+            <div id="search-status" class="status" aria-live="polite"></div>
+            <div id="search-results" class="results"></div>
+        </div>
+    </div>
+</main>
+
+<script>
+    const uploadForm = document.getElementById('upload-form');
+    const fileInput = document.getElementById('file-input');
+    const uploadStatus = document.getElementById('upload-status');
+    const searchForm = document.getElementById('search-form');
+    const searchQuery = document.getElementById('search-query');
+    const searchStatus = document.getElementById('search-status');
+    const searchResults = document.getElementById('search-results');
+
+    function setStatus(el, message, type) {
+        el.textContent = message;
+        el.classList.remove('success', 'error');
+        if (type) {
+            el.classList.add(type);
+        }
+    }
+
+    async function createPresign(contentType) {
+        const res = await fetch(`/api/images/presign?contentType=${encodeURIComponent(contentType)}`, { method: 'POST' });
+        if (!res.ok) {
+            throw new Error(`Presign failed: ${res.status} ${await res.text()}`);
+        }
+        return res.json();
+    }
+
+    async function uploadToS3(url, file, contentType) {
+        const res = await fetch(url, {
+            method: 'PUT',
+            headers: { 'Content-Type': contentType },
+            body: file
+        });
+        if (!res.ok) {
+            throw new Error(`S3 upload failed: ${res.status} ${await res.text()}`);
+        }
+    }
+
+    async function indexImage(imageId, s3Key) {
+        const res = await fetch('/api/images/index', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ imageId, s3Key })
+        });
+        if (!res.ok) {
+            throw new Error(`Indexing failed: ${res.status} ${await res.text()}`);
+        }
+        return res.json();
+    }
+
+    uploadForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const file = fileInput.files[0];
+        if (!file) {
+            setStatus(uploadStatus, 'Please choose an image file first.', 'error');
+            return;
+        }
+        setStatus(uploadStatus, 'Requesting presigned URL…');
+        try {
+            const contentType = file.type || 'image/jpeg';
+            const presign = await createPresign(contentType);
+            setStatus(uploadStatus, 'Uploading to S3…');
+            await uploadToS3(presign.uploadUrl, file, contentType);
+            setStatus(uploadStatus, 'Indexing with Rekognition…');
+            const record = await indexImage(presign.imageId, presign.s3Key);
+            setStatus(uploadStatus, `Done! Image indexed.\nimageId: ${record.imageId}\ns3Key: ${record.s3Key}\nlabels: ${(record.labels || []).join(', ')}`, 'success');
+            fileInput.value = '';
+        } catch (err) {
+            console.error(err);
+            setStatus(uploadStatus, err.message, 'error');
+        }
+    });
+
+    async function searchByLabel(query) {
+        const res = await fetch(`/api/images/search?q=${encodeURIComponent(query)}`);
+        if (!res.ok) {
+            throw new Error(`Search failed: ${res.status} ${await res.text()}`);
+        }
+        return res.json();
+    }
+
+    function renderResults(items) {
+        searchResults.innerHTML = '';
+        if (!items.length) {
+            searchResults.innerHTML = '<div class=\"result\">No matches.</div>';
+            return;
+        }
+        for (const item of items) {
+            const div = document.createElement('div');
+            div.className = 'result';
+            const labels = (item.labels || []).map(label => `<span class=\"pill\">${label}</span>`).join('');
+            const imgTag = item.viewUrl
+                ? `<img src=\"${item.viewUrl}\" alt=\"preview\" style=\"width:100%;max-height:220px;object-fit:cover;border-radius:8px;border:1px solid var(--border);margin-top:8px;\">`
+                : '<div class=\"meta\" style=\"margin-top:8px;\">No preview available</div>';
+            div.innerHTML = `
+                ${imgTag}
+                <div style=\"margin-top:8px;\">${labels || '<span class=\"meta\">No labels stored</span>'}</div>
+            `;
+            searchResults.appendChild(div);
+        }
+    }
+
+    searchForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const q = searchQuery.value.trim();
+        if (!q) {
+            setStatus(searchStatus, 'Enter a label to search.', 'error');
+            return;
+        }
+        setStatus(searchStatus, 'Searching…');
+        try {
+            const items = await searchByLabel(q);
+            setStatus(searchStatus, `Found ${items.length} item(s).`, 'success');
+            renderResults(items);
+        } catch (err) {
+            console.error(err);
+            setStatus(searchStatus, err.message, 'error');
+        }
+    });
+</script>
+</body>
+</html>
